@@ -904,7 +904,6 @@ class subscription_service {
         if ($actions) {
             $menu = new \action_menu();
             $menu->set_kebab_trigger(get_string('moreactions', 'paygw_stripe'));
-            $menu->set_menu_left();
             foreach ($actions as $action) {
                 $attributes = ['data-action' => $action['action']];
                 if ($action['action'] === 'cancel') {

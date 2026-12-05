@@ -135,6 +135,8 @@ echo html_writer::tag(
 );
 
 $table = new \html_table();
+// WSB Merito: no scrolling wrapper (.table-responsive) – it would cut off the action menu below the last row.
+$table->responsive = false;
 $table->head = [
     get_string('product', 'paygw_stripe'),
     get_string('fee', 'paygw_stripe'),
