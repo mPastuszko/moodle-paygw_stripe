@@ -474,8 +474,11 @@ final class subscription_service_test extends stripe_testcase {
         $row = $service->get_subscription_table_data($moodlesub);
         $this->assertSame('Course Access', $row[0]);
         $this->assertStringContainsString(' / ', $row[1]);
+        // WSB Merito: one "Actions" cell – "Change plan" as the main button, the others in the menu.
+        $this->assertCount(5, $row);
+        $this->assertStringContainsString('action=changeplan', $row[4]);
         $this->assertStringContainsString('action=portal', $row[4]);
-        $this->assertStringContainsString('cancel.php', $row[5]);
+        $this->assertStringContainsString('cancel.php', $row[4]);
     }
 
     /**
