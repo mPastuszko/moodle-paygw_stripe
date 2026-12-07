@@ -105,7 +105,15 @@ if ($subid != null) {
             $subscriptionservice->load_portal($subscription);
         } else if ($action == 'changeplan') {
             // WSB Merito: choosing a new plan in the Stripe customer portal; it returns with action=planreturn.
-            $subscriptionservice->load_portal($subscription, 'subscription_update');
+            // No other plan in the portal settings (e.g. yearly → monthly blocked): explain how to switch instead.
+            if ($subscriptionservice->change_plan_available($subscription)) {
+                $subscriptionservice->load_portal($subscription, 'subscription_update');
+            } else {
+                $message = subscription_service::change_plan_unavailable_message(
+                    $subscriptionservice->get_current_period_end($subscription)
+                );
+                $level = \core\output\notification::NOTIFY_INFO;
+            }
         } else if ($action == 'planreturn') {
             // WSB Merito: back from the portal – sync the plan now instead of waiting for the webhook.
             // The message also when the webhook synced the change first: compare with the plan the customer left from.

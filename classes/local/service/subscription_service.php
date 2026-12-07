@@ -46,6 +46,11 @@ class subscription_service {
     private $stripe;
 
     /**
+     * @var string[]|null Prices offered in the default customer portal configuration (read once per service).
+     */
+    private ?array $portalplanprices = null;
+
+    /**
      * @var subscription_repository The subscription repository.
      */
     private subscription_repository $subscriptionrepository;
@@ -823,6 +828,8 @@ class subscription_service {
                 $renewal = $ended ? '–' : userdate(self::period_end($subscription));
                 $status = get_string('subscriptionstatus:' . ($ended ? 'canceled' : $moodlesub->status), 'paygw_stripe');
             }
+            $stripestatus = $ended ? 'canceled' : (string) ($subscription->status ?? $moodlesub->status);
+            $canchangeplan = !$ended && !$ending && $this->can_change_plan($priceid);
 
             return [
                 s($product->name),
@@ -831,8 +838,10 @@ class subscription_service {
                 $status,
                 $this->render_subscription_actions(
                     $moodlesub,
-                    $ended ? 'canceled' : (string) ($subscription->status ?? $moodlesub->status),
-                    $ending
+                    $stripestatus,
+                    $ending,
+                    $canchangeplan,
+                    self::period_end($subscription)
                 ),
             ];
         } catch (ApiErrorException $err) {
@@ -845,22 +854,86 @@ class subscription_service {
     }
 
     /**
+     * Whether the customer portal offers another plan for a subscription on this price (WSB Merito).
+     *
+     * The plans to switch to are the prices listed in the default customer portal configuration (Stripe Dashboard:
+     * Settings → Billing → Customer portal → Upgrades and downgrades). Leaving a plan out of that list blocks
+     * switching to it – e.g. only the yearly plan listed: monthly → yearly works, yearly → monthly does not, and the
+     * portal refuses it too. When the configuration cannot be read, the portal decides (true).
+     *
+     * @param string $priceid Current price of the subscription
+     * @return bool
+     */
+    public function can_change_plan(string $priceid): bool {
+        if ($this->portalplanprices === null) {
+            try {
+                $configs = $this->stripe->billingPortal->configurations->all([
+                    'is_default' => true,
+                    'active' => true,
+                    'limit' => 1,
+                    'expand' => ['data.features.subscription_update.products'],
+                ]);
+                $update = $configs->data[0]->features->subscription_update ?? null;
+                $prices = [];
+                if ($update && !empty($update->enabled)) {
+                    foreach ($update->products ?? [] as $product) {
+                        foreach ($product->prices ?? [] as $price) {
+                            $prices[] = is_string($price) ? $price : $price->id;
+                        }
+                    }
+                }
+                $this->portalplanprices = $prices;
+            } catch (\Throwable $e) {
+                debugging(
+                    'paygw_stripe: cannot read the customer portal configuration: ' . $e->getMessage(),
+                    DEBUG_DEVELOPER
+                );
+                return true;
+            }
+        }
+        return (bool) array_diff($this->portalplanprices, [$priceid]);
+    }
+
+    /**
+     * Whether the plan of a stored subscription can be changed in the customer portal right now (WSB Merito).
+     *
+     * @param subscription $moodlesub
+     * @return bool
+     * @throws ApiErrorException
+     */
+    public function change_plan_available(subscription $moodlesub): bool {
+        $subscription = $this->stripe->subscriptions->retrieve($moodlesub->subscriptionid);
+        $priceid = $subscription->items->data[0]->price->id ?? $moodlesub->priceid;
+        return $this->can_change_plan($priceid);
+    }
+
+    /**
      * Actions offered for a subscription on "My subscriptions" (WSB Merito).
      *
      * The first one is the main action for the state of the subscription and is shown as a button; the others go to
-     * the menu next to it. Active: change plan, then change payment method and cancel. Payment overdue or
-     * incomplete: change payment method (it decides whether access is kept), then cancel. Cancelled at the end of
-     * the period: resume. Ended: none.
+     * the menu next to it. Active: change plan, then change payment method and cancel; when the portal offers no other
+     * plan (e.g. yearly → monthly is blocked), change payment method comes first and "Change plan" in the menu only
+     * explains how to switch (action 'changeplaninfo'). Payment overdue or incomplete: change payment method (it
+     * decides whether access is kept), then cancel. Cancelled at the end of the period: resume. Ended: none.
      *
      * @param subscription $moodlesub
      * @param string $status Current Stripe status ('canceled' for an ended subscription)
      * @param bool $ending Cancelled at the end of the paid period
+     * @param bool $canchangeplan The customer portal offers another plan
      * @return array<int, array{action: string, url: moodle_url, label: string}>
      */
-    public static function get_subscription_actions(subscription $moodlesub, string $status, bool $ending): array {
+    public static function get_subscription_actions(
+        subscription $moodlesub,
+        string $status,
+        bool $ending,
+        bool $canchangeplan = true
+    ): array {
         $base = '/payment/gateway/stripe/subscriptions.php';
+        $changeplanurl = new moodle_url($base, ['action' => 'changeplan', 'subscriptionid' => $moodlesub->id]);
         $changeplan = ['action' => 'changeplan', 'label' => get_string('changeplan', 'paygw_stripe'),
-            'url' => new moodle_url($base, ['action' => 'changeplan', 'subscriptionid' => $moodlesub->id])];
+            'url' => $changeplanurl];
+        $changeplaninfo = ['action' => 'changeplaninfo', 'label' => get_string('changeplan', 'paygw_stripe'),
+            'url' => $changeplanurl];
         $paymentmethod = ['action' => 'portal', 'label' => get_string('updatepaymentmethod', 'paygw_stripe'),
             'url' => new moodle_url($base, ['action' => 'portal', 'subscriptionid' => $moodlesub->id])];
         $cancel = ['action' => 'cancel', 'label' => get_string('cancelsubscription', 'paygw_stripe'),
@@ -876,7 +949,7 @@ class subscription_service {
             return [$resume];
         }
         if (in_array($status, ['active', 'trialing'], true)) {
-            return [$changeplan, $paymentmethod, $cancel];
+            return $canchangeplan ? [$changeplan, $paymentmethod, $cancel] : [$paymentmethod, $changeplaninfo, $cancel];
         }
         return [$paymentmethod, $cancel];
     }
@@ -884,15 +957,27 @@ class subscription_service {
     /**
      * HTML of the "Actions" cell: the main action as a button and the others in a menu (WSB Merito).
      *
+     * "Change plan" without another plan to choose opens an information window (Moodle alert modal, core/utility)
+     * explaining that the plan can be changed after the current one ends; without JavaScript the link shows the same
+     * text as a notice.
+     *
      * @param subscription $moodlesub
      * @param string $status Current Stripe status ('canceled' for an ended subscription)
      * @param bool $ending Cancelled at the end of the paid period
+     * @param bool $canchangeplan The customer portal offers another plan
+     * @param int|null $periodend End of the paid period
      * @return string
      */
-    private function render_subscription_actions(subscription $moodlesub, string $status, bool $ending): string {
-        global $OUTPUT;
+    private function render_subscription_actions(
+        subscription $moodlesub,
+        string $status,
+        bool $ending,
+        bool $canchangeplan = true,
+        ?int $periodend = null
+    ): string {
+        global $OUTPUT, $PAGE;
 
-        $actions = self::get_subscription_actions($moodlesub, $status, $ending);
+        $actions = self::get_subscription_actions($moodlesub, $status, $ending, $canchangeplan);
         if (!$actions) {
             return '';
         }
@@ -909,11 +994,31 @@ class subscription_service {
                 if ($action['action'] === 'cancel') {
                     $attributes['class'] = 'text-danger';
                 }
+                if ($action['action'] === 'changeplaninfo') {
+                    $PAGE->requires->js_amd_inline("require(['core/utility']);");
+                    $attributes += [
+                        'data-modal' => 'alert',
+                        'data-modal-title-str' => json_encode(['changeplan', 'paygw_stripe']),
+                        'data-modal-content' => self::change_plan_unavailable_message($periodend),
+                    ];
+                }
                 $menu->add(new \action_menu_link_secondary($action['url'], null, $action['label'], $attributes));
             }
             $html .= $OUTPUT->render($menu);
         }
         return \html_writer::div($html, 'paygw_stripe-subscription-actions d-flex align-items-center');
+    }
+
+    /**
+     * Explanation shown when the plan of a subscription cannot be changed in the customer portal (WSB Merito).
+     *
+     * @param int|null $periodend End of the paid period
+     * @return string
+     */
+    public static function change_plan_unavailable_message(?int $periodend): string {
+        return $periodend
+            ? get_string('changeplannotoffered', 'paygw_stripe', self::format_subscription_date($periodend))
+            : get_string('changeplannotofferedgeneric', 'paygw_stripe');
     }
 
     /**

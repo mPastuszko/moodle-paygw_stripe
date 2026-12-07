@@ -38,6 +38,7 @@ use Stripe\Service\ProductService;
 use Stripe\Service\SubscriptionService;
 use Stripe\Service\BillingPortal\BillingPortalServiceFactory;
 use Stripe\Service\BillingPortal\SessionService as PortalSessionService;
+use Stripe\Service\BillingPortal\ConfigurationService as PortalConfigurationService;
 
 require_once(__DIR__ . '/../../fixtures/stripe_testcase.php');
 
@@ -285,6 +286,7 @@ final class plan_switch_test extends stripe_testcase {
             'trialing' => ['trialing', false, ['changeplan', 'portal', 'cancel']],
             'past due' => ['past_due', false, ['portal', 'cancel']],
             'unpaid' => ['unpaid', false, ['portal', 'cancel']],
+            'no other plan in the portal' => ['active', false, ['portal', 'changeplaninfo', 'cancel'], false],
             'cancelled at period end' => ['active', true, ['resume']],
             'ended' => ['canceled', false, []],
         ];
@@ -297,10 +299,74 @@ final class plan_switch_test extends stripe_testcase {
      * @param string $status
      * @param bool $ending
      * @param array $expected
+     * @param bool $canchangeplan
      */
-    public function test_subscription_actions(string $status, bool $ending, array $expected): void {
+    public function test_subscription_actions(string $status, bool $ending, array $expected, bool $canchangeplan = true): void {
         $moodlesub = new subscription_model(7, 42, 'sub_switch', 'cus_switch', $status, 'prod_monthly', 'price_monthly');
-        $actions = subscription_service::get_subscription_actions($moodlesub, $status, $ending);
+        $actions = subscription_service::get_subscription_actions($moodlesub, $status, $ending, $canchangeplan);
         $this->assertSame($expected, array_column($actions, 'action'));
+    }
+
+    /**
+     * Mock the default customer portal configuration.
+     *
+     * @param array|null $products Products with prices offered for switching (null = switching disabled)
+     * @return \PHPUnit\Framework\MockObject\MockObject configurations service
+     */
+    private function portal_configuration(?array $products): \PHPUnit\Framework\MockObject\MockObject {
+        $portal = $this->mock_stripe_service('billingPortal', BillingPortalServiceFactory::class);
+        $configurations = $this->createMock(PortalConfigurationService::class);
+        $portal->method('__get')->with('configurations')->willReturn($configurations);
+        $configurations->method('all')->willReturn(\Stripe\Collection::constructFrom(['object' => 'list', 'data' => [[
+            'id' => 'bpc_default', 'object' => 'billing_portal.configuration', 'is_default' => true,
+            'features' => ['subscription_update' => ['enabled' => $products !== null, 'products' => $products ?? []]],
+        ]]]));
+        return $configurations;
+    }
+
+    /**
+     * Only the yearly plan in the portal settings: monthly can switch, yearly cannot (yearly → monthly blocked).
+     */
+    public function test_can_change_plan_follows_portal_settings(): void {
+        $this->portal_configuration([['product' => 'prod_yearly', 'prices' => ['price_yearly']]]);
+        $service = new subscription_service($this->client);
+
+        $this->assertTrue($service->can_change_plan('price_monthly'));
+        $this->assertFalse($service->can_change_plan('price_yearly'));
+    }
+
+    /**
+     * Plan switching turned off in the portal settings: no plan to switch to.
+     */
+    public function test_can_change_plan_when_switching_is_off(): void {
+        $this->portal_configuration(null);
+        $this->assertFalse((new subscription_service($this->client))->can_change_plan('price_monthly'));
+    }
+
+    /**
+     * An unreadable portal configuration (e.g. a key without the permission) leaves the decision to the portal.
+     */
+    public function test_can_change_plan_when_configuration_cannot_be_read(): void {
+        $configurations = $this->portal_configuration([]);
+        $configurations->method('all')->willThrowException(
+            \Stripe\Exception\PermissionException::factory('No permission', 403)
+        );
+        $this->assertTrue((new subscription_service($this->client))->can_change_plan('price_yearly'));
+        $this->assertDebuggingCalled();
+    }
+
+    /**
+     * The explanation names the end of the paid period.
+     */
+    public function test_change_plan_unavailable_message(): void {
+        $end = make_timestamp(2027, 12, 7);
+        $this->assertStringContainsString(
+            subscription_service::format_subscription_date($end),
+            subscription_service::change_plan_unavailable_message($end)
+        );
+        $this->assertSame(
+            get_string('changeplannotofferedgeneric', 'paygw_stripe'),
+            subscription_service::change_plan_unavailable_message(null)
+        );
     }
 }
